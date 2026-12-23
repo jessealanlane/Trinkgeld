@@ -1481,7 +1481,7 @@
         </div>
     </div>
 
-    <script src="cloud.js?v=37"></script>
+    <script src="cloud.js?v=38"></script>
     <script>
         (function(){
             function getStoreFromURL(){
@@ -1946,6 +1946,54 @@
             return !!(currentLatest && loadedLatest && loadedLatest < currentLatest);
         }
 
+        let cloudAccessState = { ok: false, pending: true, reason: '', message: '' };
+
+        function cloudFailureText(reason) {
+            if (window.cloud && typeof window.cloud.cloudFailureMessage === 'function') {
+                return window.cloud.cloudFailureMessage(reason);
+            }
+            if (reason === 'network') return 'Keine Verbindung zum Server, bitte später erneut versuchen.';
+            if (reason === 'server') return 'Der Server ist gerade nicht erreichbar. Bitte später erneut versuchen.';
+            return 'Bitte melde dich erneut an.';
+        }
+
+        function applyCloudAccessFailure(reason) {
+            const kind = reason === 'network' || reason === 'server' ? reason : 'auth';
+            cloudAccessState = {
+                ok: false,
+                pending: false,
+                reason: kind,
+                message: cloudFailureText(kind)
+            };
+            if (window.cloud && typeof window.cloud.showCloudGate === 'function') {
+                window.cloud.showCloudGate(kind);
+            }
+            if (typeof displayTodayEntries === 'function') {
+                try { displayTodayEntries(); } catch (e) {}
+            }
+            return false;
+        }
+
+        async function ensureCloudAccessForUi() {
+            if (!window.cloud || typeof window.cloud.probeCloudAccess !== 'function') {
+                return applyCloudAccessFailure('auth');
+            }
+            try {
+                const access = await window.cloud.probeCloudAccess();
+                if (!access || !access.ok) {
+                    return applyCloudAccessFailure(access && access.reason);
+                }
+                cloudAccessState = { ok: true, pending: false, reason: '', message: '' };
+                if (typeof window.cloud.hideCloudGate === 'function') window.cloud.hideCloudGate();
+                return true;
+            } catch (e) {
+                const reason = window.cloud.classifyCloudFailure
+                    ? window.cloud.classifyCloudFailure(e)
+                    : 'server';
+                return applyCloudAccessFailure(reason);
+            }
+        }
+
         async function fetchCloudWorkEntriesForRange(startDate, endDate) {
             if (!startDate || !endDate) return null;
             if (!window.cloud || typeof window.cloud.fetchWorkEntries !== 'function') return null;
@@ -1954,9 +2002,13 @@
                     from: startDate,
                     to: endDate
                 });
-                if (!result || !result.ok || !Array.isArray(result.entries)) return null;
+                if (!result || !result.ok || !Array.isArray(result.entries)) {
+                    applyCloudAccessFailure(result && result.reason);
+                    return null;
+                }
                 return result.entries;
             } catch (e) {
+                applyCloudAccessFailure(window.cloud && window.cloud.classifyCloudFailure ? window.cloud.classifyCloudFailure(e) : 'server');
                 return null;
             }
         }
@@ -2000,10 +2052,16 @@
         }
 
         async function refreshLiveShifts(workDate) {
-            if (!window.cloud || typeof window.cloud.fetchWorkEntries !== 'function') return false;
+            if (!window.cloud || typeof window.cloud.fetchWorkEntries !== 'function') {
+                applyCloudAccessFailure('auth');
+                return false;
+            }
             try {
                 const result = await window.cloud.fetchWorkEntries(currentStoreId(), workDate || undefined);
-                if (!result || !result.ok) return false;
+                if (!result || !result.ok) {
+                    applyCloudAccessFailure(result && result.reason);
+                    return false;
+                }
                 if (workDate) {
                     const others = workEntries.filter(entry => entry.workDate !== workDate);
                     workEntries = others.concat(result.entries || []);
@@ -2044,8 +2102,10 @@
                         await recalculateSavedTipsForDate(workDate, { silent: true });
                     } catch (e) {}
                 }
+                cloudAccessState = { ok: true, pending: false, reason: '', message: '' };
                 return true;
             } catch (e) {
+                applyCloudAccessFailure(window.cloud && window.cloud.classifyCloudFailure ? window.cloud.classifyCloudFailure(e) : 'server');
                 return false;
             }
         }
@@ -2063,10 +2123,17 @@
 
         async function initLiveWorkEntries() {
             setLiveShiftStatus('Lade aktuelle Schichten…');
+            const allowed = await ensureCloudAccessForUi();
+            if (!allowed) {
+                setLiveShiftStatus(cloudAccessState.message || cloudFailureText(cloudAccessState.reason));
+                displayTodayEntries();
+                return;
+            }
             const ok = await refreshLiveShifts();
             setLiveShiftStatus(ok
                 ? ('Schichten sind aktuell (' + formatLiveClock() + ').')
-                : 'Lokale Schichten geladen. Live-Abgleich nicht verfügbar.');
+                : (cloudAccessState.message || 'Schichten konnten nicht geladen werden.'));
+            if (!ok) displayTodayEntries();
             if (liveShiftPollTimer) clearInterval(liveShiftPollTimer);
             liveShiftPollTimer = setInterval(function () {
                 const entryTab = document.getElementById('entry');
@@ -2077,6 +2144,7 @@
                 if (!date) return;
                 refreshLiveShifts(date).then(function (refreshed) {
                     if (refreshed) setLiveShiftStatus('Schichtplan aktualisiert (' + formatLiveClock() + ').');
+                    else if (cloudAccessState.message) setLiveShiftStatus(cloudAccessState.message);
                 });
             }, 10000);
         }
@@ -2085,7 +2153,12 @@
             persistWorkEntriesLocal();
             displayTodayEntries();
             if (!window.cloud || typeof window.cloud.upsertWorkEntry !== 'function') {
-                return { ok: false, extra: 0 };
+                applyCloudAccessFailure('auth');
+                return { ok: false, extra: 0, reason: 'auth' };
+            }
+            const allowed = await ensureCloudAccessForUi();
+            if (!allowed) {
+                return { ok: false, extra: 0, reason: cloudAccessState.reason || 'auth' };
             }
             liveShiftSyncing = true;
             try {
@@ -2097,8 +2170,12 @@
                 setLiveShiftStatus('Gespeichert ' + formatLiveClock() + '.');
                 return { ok: true, extra: Math.max(0, after - before) };
             } catch (e) {
-                setLiveShiftStatus('Lokal gespeichert. Cloud-Speichern fehlgeschlagen.');
-                return { ok: false, extra: 0, error: e };
+                const reason = window.cloud && window.cloud.classifyCloudFailure
+                    ? window.cloud.classifyCloudFailure(e)
+                    : 'server';
+                applyCloudAccessFailure(reason);
+                setLiveShiftStatus(cloudFailureText(reason));
+                return { ok: false, extra: 0, error: e, reason: reason };
             } finally {
                 liveShiftSyncing = false;
             }
@@ -2115,9 +2192,12 @@
                 }
                 return msg;
             }
+            if (sync && (sync.reason === 'auth' || sync.reason === 'network' || sync.reason === 'server')) {
+                return cloudFailureText(sync.reason);
+            }
             return isUpdate
-                ? 'Eintrag wurde lokal aktualisiert. Cloud-Speichern fehlgeschlagen.'
-                : 'Eintrag wurde lokal gespeichert. Cloud-Speichern fehlgeschlagen.';
+                ? 'Cloud-Speichern fehlgeschlagen. Die Änderung wurde nicht übernommen.'
+                : 'Cloud-Speichern fehlgeschlagen. Der Eintrag wurde nicht gespeichert.';
         }
 
         let appStateCloudSyncPromise = null;
@@ -2187,7 +2267,11 @@
             if (appStateCloudSyncPromise) return appStateCloudSyncPromise;
             appStateCloudSyncPromise = syncFn(currentStoreId())
                 .catch(function (error) {
-                    return { ok: false, error: error };
+                    const reason = window.cloud && window.cloud.classifyCloudFailure
+                        ? window.cloud.classifyCloudFailure(error)
+                        : 'server';
+                    applyCloudAccessFailure(reason);
+                    return { ok: false, error: error, reason: reason };
                 })
                 .finally(function () {
                     appStateCloudSyncPromise = null;
@@ -2210,8 +2294,13 @@
                     tipStateCloudSyncQueued = false;
                     try {
                         last = await syncFn(currentStoreId());
+                        if (last && !last.ok && last.reason) applyCloudAccessFailure(last.reason);
                     } catch (error) {
-                        last = { ok: false, error: error };
+                        const reason = window.cloud && window.cloud.classifyCloudFailure
+                            ? window.cloud.classifyCloudFailure(error)
+                            : 'server';
+                        applyCloudAccessFailure(reason);
+                        last = { ok: false, error: error, reason: reason };
                     }
                 }
                 return last;
@@ -2255,12 +2344,15 @@
                 return `${baseMessage} Cloud synchronisiert.`;
             }
             if (sync && sync.reason === 'auth') {
-                return `${baseMessage} (Cloud-Anmeldung erforderlich für Sync.)`;
+                return cloudFailureText('auth');
+            }
+            if (sync && sync.reason === 'network') {
+                return cloudFailureText('network');
             }
             if (sync && sync.reason === 'unavailable') {
-                return baseMessage;
+                return 'Cloud-Speichern fehlgeschlagen. Die Änderung wurde nicht übernommen.';
             }
-            return `${baseMessage} Lokal gespeichert. Cloud-Synchronisation fehlgeschlagen.`;
+            return `${baseMessage} Cloud-Synchronisation fehlgeschlagen.`;
         }
 
         function tipSaveMessage(baseMessage, sync) {
@@ -9138,6 +9230,10 @@
         }
         
         async function addEntry() {
+            if (!await ensureCloudAccessForUi()) {
+                showMessage(cloudAccessState.message || cloudFailureText(cloudAccessState.reason), 'danger');
+                return;
+            }
             const nameSelect = document.getElementById('employeeName');
             const deptSelect = document.getElementById('employeeDepartment');
             const workDate = document.getElementById('workDate').value;
@@ -9274,6 +9370,7 @@
             };
             
             let isUpdate = (existingIndex >= 0);
+            const previousEntry = existingIndex >= 0 ? Object.assign({}, workEntries[existingIndex]) : null;
             
             if (existingIndex >= 0) {
                 // Only admin can edit existing entries
@@ -9297,6 +9394,19 @@
             localStorage.setItem('workEntries', JSON.stringify(workEntries));
             displayTodayEntries();
             const liveSync = await syncSavedWorkEntry(entry);
+            if (!liveSync || !liveSync.ok) {
+                if (isUpdate && previousEntry) {
+                    const previousIndex = workEntries.findIndex(item => item && item.timestamp === previousEntry.timestamp);
+                    if (previousIndex >= 0) workEntries[previousIndex] = previousEntry;
+                    else workEntries.push(previousEntry);
+                } else {
+                    workEntries = workEntries.filter(item => !(item && item.timestamp === entry.timestamp));
+                }
+                persistWorkEntriesLocal();
+                displayTodayEntries();
+                showMessage(liveSaveMessage(liveSync, isUpdate), 'danger');
+                return;
+            }
 
             if (savedTipsSourceForDate(workDate)) {
                 const results = await recalculateSavedTipsForDate(workDate, { awaitSync: true });
@@ -9314,7 +9424,7 @@
                     return;
                 }
             }
-            
+
             // Show appropriate message for new entry or unlocked tips
             if (isUpdate) {
                 showMessage(liveSaveMessage(liveSync, true), 'success');
@@ -9402,6 +9512,18 @@
             const todayEntries = workEntries.filter(entry => entry.workDate === today);
             
             const container = document.getElementById('todayEntries');
+            if (!container) return;
+
+            if (cloudAccessState.pending) {
+                container.innerHTML = '<p style="text-align: center; color: #666; padding: 40px;">Lade Schichten…</p>';
+                return;
+            }
+            if (!cloudAccessState.ok) {
+                container.innerHTML = '<p style="text-align: center; color: #c0392b; padding: 40px; font-weight: 700;">' +
+                    (cloudAccessState.message || cloudFailureText(cloudAccessState.reason)) +
+                    '</p>';
+                return;
+            }
             
             if (todayEntries.length === 0) {
                 container.innerHTML = '<p style="text-align: center; color: #666; padding: 40px;">Keine Einträge für diesen Tag.</p>';
@@ -10534,6 +10656,10 @@
         }
 
         async function saveWeeklyTipsOverviewRow(date) {
+            if (!await ensureCloudAccessForUi()) {
+                showMessage(cloudAccessState.message || cloudFailureText(cloudAccessState.reason), 'danger');
+                return;
+            }
             const result = persistWeeklyTipsOverviewRow(date);
             if (!result.message) return;
             if (!result.success) {
@@ -10543,11 +10669,15 @@
             const sync = await syncSavedTipState();
             showMessage(
                 tipSaveMessage(result.message, sync),
-                sync && sync.ok ? 'success' : (sync && sync.reason === 'auth' ? 'success' : 'warning')
+                sync && sync.ok ? 'success' : 'danger'
             );
         }
 
         async function saveAllWeeklyTipsOverviewChanges() {
+            if (!await ensureCloudAccessForUi()) {
+                showMessage(cloudAccessState.message || cloudFailureText(cloudAccessState.reason), 'danger');
+                return;
+            }
             const dirtyDates = getRenderedWeeklyTipDates().filter(date => {
                 const button = document.getElementById(`weeklyTipSave_${date}`);
                 return button?.dataset.editable === 'true' && isWeeklyTipRowDirty(date);
@@ -10573,13 +10703,18 @@
             const sync = await syncSavedTipState();
             showMessage(
                 tipSaveMessage(baseMessage, sync),
-                sync && sync.ok ? 'success' : (sync && sync.reason === 'auth' ? 'success' : 'warning')
+                sync && sync.ok ? 'success' : 'danger'
             );
         }
 
-        function renderWeeklyTipsOverview() {
+        async function renderWeeklyTipsOverview() {
             const container = document.getElementById('weeklyTipsOverview');
             if (!container) return;
+            if (!await ensureCloudAccessForUi()) {
+                container.innerHTML = '<p style="text-align:center;color:#c0392b;padding:24px;font-weight:700;">' +
+                    (cloudAccessState.message || cloudFailureText(cloudAccessState.reason)) + '</p>';
+                return;
+            }
 
             const dateRange = getSelectedWeeklyDateRange();
             if (!dateRange) {
@@ -10714,7 +10849,16 @@
             refreshWeeklyTipsOverviewSaveAllButton();
         }
         
-        function generateWeeklyReport() {
+        async function generateWeeklyReport() {
+            if (!await ensureCloudAccessForUi()) {
+                const weeklyResults = document.getElementById('weeklyResults');
+                if (weeklyResults) {
+                    weeklyResults.innerHTML = '<p style="text-align:center;color:#c0392b;padding:24px;font-weight:700;">' +
+                        (cloudAccessState.message || cloudFailureText(cloudAccessState.reason)) + '</p>';
+                }
+                showMessage(cloudAccessState.message || cloudFailureText(cloudAccessState.reason), 'danger');
+                return;
+            }
             // Get date range from period or manual selection
             const dateRange = getSelectedWeeklyDateRange();
             
@@ -11161,6 +11305,15 @@
         }
         
         async function generatePersonalReport() {
+            if (!await ensureCloudAccessForUi()) {
+                const resultsDiv = document.getElementById('personalResults');
+                if (resultsDiv) {
+                    resultsDiv.innerHTML = '<p style="text-align:center;color:#c0392b;padding:24px;font-weight:700;">' +
+                        (cloudAccessState.message || cloudFailureText(cloudAccessState.reason)) + '</p>';
+                }
+                showMessage(cloudAccessState.message || cloudFailureText(cloudAccessState.reason), 'danger');
+                return;
+            }
             // Get selected employee
             const select = document.getElementById('personalEmployeeSelect');
             const selectedValue = select.value;
@@ -11249,9 +11402,16 @@
             const end = new Date(endDate);
 
             const freshPeriodEntries = await fetchCloudWorkEntriesForRange(startDate, endDate);
-            if (freshPeriodEntries) {
-                useCloudWorkEntriesForRange(startDate, endDate, freshPeriodEntries);
+            if (!Array.isArray(freshPeriodEntries)) {
+                const resultsDiv = document.getElementById('personalResults');
+                if (resultsDiv) {
+                    resultsDiv.innerHTML = '<p style="text-align:center;color:#c0392b;padding:24px;font-weight:700;">' +
+                        (cloudAccessState.message || cloudFailureText(cloudAccessState.reason || 'server')) + '</p>';
+                }
+                showMessage(cloudAccessState.message || cloudFailureText(cloudAccessState.reason || 'server'), 'danger');
+                return;
             }
+            useCloudWorkEntriesForRange(startDate, endDate, freshPeriodEntries);
 
             const personalEntries = workEntries.filter(entry => {
                 const entryDate = new Date(entry.workDate);
@@ -11543,6 +11703,10 @@
         }
         
         async function deleteEntry(name, date, department, timestamp) {
+            if (!await ensureCloudAccessForUi()) {
+                showMessage(cloudAccessState.message || cloudFailureText(cloudAccessState.reason), 'danger');
+                return;
+            }
             // Check if the date is in a locked (paid) period FIRST
             const lockedPeriod = getLockedPeriodForDate(date);
             if (lockedPeriod) {
@@ -11569,15 +11733,23 @@
             const entry = workEntries[entryIndex];
             
             if (confirm(`Möchten Sie den Eintrag für ${name} am ${date} wirklich löschen?`)) {
-                workEntries.splice(entryIndex, 1);
-                localStorage.setItem('workEntries', JSON.stringify(workEntries));
-                displayTodayEntries();
                 try {
-                    if (window.cloud && window.cloud.deleteWorkEntry) {
-                        await window.cloud.deleteWorkEntry(currentStoreId(), timestamp);
-                        await refreshLiveShifts(date);
+                    if (!window.cloud || !window.cloud.deleteWorkEntry) {
+                        throw new Error('Bitte melde dich erneut an.');
                     }
-                } catch (e) {}
+                    await window.cloud.deleteWorkEntry(currentStoreId(), timestamp);
+                    workEntries.splice(entryIndex, 1);
+                    localStorage.setItem('workEntries', JSON.stringify(workEntries));
+                    displayTodayEntries();
+                    await refreshLiveShifts(date);
+                } catch (e) {
+                    const reason = window.cloud && window.cloud.classifyCloudFailure
+                        ? window.cloud.classifyCloudFailure(e)
+                        : 'server';
+                    applyCloudAccessFailure(reason);
+                    showMessage(cloudFailureText(reason), 'danger');
+                    return;
+                }
                 
                 // If tips were already saved for this date, auto-recalculate after deletion
                 if (savedTipsSourceForDate(date)) {
@@ -13705,6 +13877,11 @@
         }
         
         function confirmAndLockTips() {
+            if (!cloudAccessState.ok) {
+                showMessage(cloudAccessState.message || cloudFailureText(cloudAccessState.reason || 'auth'), 'danger');
+                ensureCloudAccessForUi();
+                return;
+            }
             const date = document.getElementById('workDate').value;
             
             // Check if the date is in a locked (paid) period
@@ -13812,8 +13989,8 @@
             syncSavedTipState().then(function (sync) {
                 const baseMessage = '✅ Trinkgelder wurden gespeichert und gesperrt. Nur Administratoren können diese jetzt ändern.';
                 showMessage(
-                    tipSaveMessage(baseMessage, sync),
-                    sync && sync.ok ? 'success' : (sync && sync.reason === 'auth' ? 'success' : 'warning')
+                    sync && sync.ok ? tipSaveMessage(baseMessage, sync) : (tipSaveMessage('', sync) || cloudFailureText((sync && sync.reason) || 'server')),
+                    sync && sync.ok ? 'success' : 'danger'
                 );
             });
         }
@@ -14535,6 +14712,7 @@
             
             displayTodayEntries();
             initLiveWorkEntries();
+            ensureCloudAccessForUi();
             
             if (workEntries.length > 0 || Object.keys(dailyCalculations).length > 0) {
                 if (totalEmployees > 0) {

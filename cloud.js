@@ -108,19 +108,54 @@ function isCloudAdmin(session) {
   return getSessionUserEmail(session).trim().toLowerCase() === CLOUD_ADMIN_EMAIL;
 }
 
+function cloudError(message, reason, status) {
+  const err = new Error(message || cloudFailureMessage(reason));
+  err.reason = reason || 'server';
+  if (status) err.status = status;
+  return err;
+}
+
+function classifyCloudFailure(error) {
+  if (!error) return 'server';
+  if (error.reason === 'auth' || error.reason === 'network' || error.reason === 'server') return error.reason;
+  const status = Number(error.status || 0);
+  if (status === 401 || status === 403) return 'auth';
+  if (status >= 500) return 'server';
+  const msg = String(error.message || error || '').toLowerCase();
+  if (error.name === 'TypeError' || msg.indexOf('failed to fetch') !== -1 || msg.indexOf('network') !== -1 || msg.indexOf('load failed') !== -1 || msg.indexOf('offline') !== -1) {
+    return 'network';
+  }
+  if (msg.indexOf('jwt') !== -1 || msg.indexOf('nicht angemeldet') !== -1 || msg.indexOf('refresh') !== -1 || msg.indexOf('session') !== -1 || msg.indexOf('invalid claim') !== -1) {
+    return 'auth';
+  }
+  return 'server';
+}
+
+function cloudFailureMessage(reason) {
+  if (reason === 'network') return 'Keine Verbindung zum Server, bitte später erneut versuchen.';
+  if (reason === 'server') return 'Der Server ist gerade nicht erreichbar. Bitte später erneut versuchen.';
+  return 'Bitte melde dich erneut an.';
+}
+
 async function supabaseAuthRequest(pathWithQuery, bodyObj) {
-  const res = await fetch(`${SUPABASE_URL}${pathWithQuery}`, {
-    method: 'POST',
-    headers: {
-      apikey: SUPABASE_ANON_KEY,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(bodyObj || {})
-  });
+  let res;
+  try {
+    res = await fetch(`${SUPABASE_URL}${pathWithQuery}`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(bodyObj || {})
+    });
+  } catch (e) {
+    throw cloudError(cloudFailureMessage('network'), 'network');
+  }
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     const msg = data && (data.error_description || data.msg || data.message || data.error) ? (data.error_description || data.msg || data.message || data.error) : `HTTP ${res.status}`;
-    throw new Error(msg);
+    const reason = (res.status === 400 || res.status === 401 || res.status === 403) ? 'auth' : (res.status >= 500 ? 'server' : 'auth');
+    throw cloudError(msg, reason, res.status);
   }
   return data;
 }
@@ -130,27 +165,151 @@ async function refreshIfNeeded(session) {
   const exp = session.expires_at;
   if (!exp || typeof exp !== 'number') return session;
   if (exp - nowSeconds() > 60) return session;
-  if (!session.refresh_token) return session;
+  if (!session.refresh_token) {
+    saveSession(null);
+    throw cloudError(cloudFailureMessage('auth'), 'auth');
+  }
 
-  const data = await supabaseAuthRequest('/auth/v1/token?grant_type=refresh_token', {
-    refresh_token: session.refresh_token
-  });
-  const next = {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token || session.refresh_token,
-    token_type: data.token_type,
-    expires_in: data.expires_in,
-    expires_at: nowSeconds() + (data.expires_in || 0),
-    user: data.user || session.user
-  };
-  saveSession(next);
-  return next;
+  try {
+    const data = await supabaseAuthRequest('/auth/v1/token?grant_type=refresh_token', {
+      refresh_token: session.refresh_token
+    });
+    const next = {
+      access_token: data.access_token,
+      refresh_token: data.refresh_token || session.refresh_token,
+      token_type: data.token_type,
+      expires_in: data.expires_in,
+      expires_at: nowSeconds() + (data.expires_in || 0),
+      user: data.user || session.user
+    };
+    saveSession(next);
+    return next;
+  } catch (e) {
+    const reason = classifyCloudFailure(e);
+    if (reason === 'auth') saveSession(null);
+    throw e && e.reason ? e : cloudError((e && e.message) || cloudFailureMessage(reason), reason);
+  }
 }
 
 async function getSession() {
   const session = loadSession();
   if (!session) return null;
-  return await refreshIfNeeded(session);
+  if (!session.access_token) {
+    saveSession(null);
+    return null;
+  }
+  try {
+    return await refreshIfNeeded(session);
+  } catch (e) {
+    if (classifyCloudFailure(e) === 'auth') return null;
+    throw e;
+  }
+}
+
+async function probeCloudAccess() {
+  try {
+    const session = await getSession();
+    if (!session) {
+      return { ok: false, reason: 'auth', message: cloudFailureMessage('auth'), session: null };
+    }
+    return { ok: true, reason: '', message: '', session: session };
+  } catch (e) {
+    const reason = classifyCloudFailure(e);
+    return { ok: false, reason: reason, message: cloudFailureMessage(reason), session: null, error: e };
+  }
+}
+
+function isCloudDataPage() {
+  try {
+    const path = String(location.pathname || '');
+    return /trinkgeld\.html$/i.test(path) || /hub\.html$/i.test(path) || !!document.getElementById('hubTitle') || !!document.getElementById('todayEntries');
+  } catch (e) {
+    return false;
+  }
+}
+
+function ensureCloudGateStyles() {
+  if (document.getElementById('cloudGateStyles')) return;
+  const style = document.createElement('style');
+  style.id = 'cloudGateStyles';
+  style.textContent = ''
+    + '#cloudGateOverlay{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:100000;padding:18px}'
+    + '#cloudGateOverlay.open{display:flex}'
+    + '#cloudGatePanel{background:#fff;border-radius:16px;padding:24px 22px;max-width:440px;width:100%;box-shadow:0 18px 50px rgba(0,0,0,.35);text-align:center;color:#2c3e50}'
+    + '#cloudGateTitle{margin:0 0 10px;font-size:22px}'
+    + '#cloudGateText{margin:0 0 18px;color:#555;line-height:1.45}'
+    + '#cloudGateActions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}'
+    + '#cloudGateLogin,#cloudGateRetry{display:inline-flex;align-items:center;justify-content:center;padding:12px 16px;border-radius:12px;border:none;cursor:pointer;font-weight:800;font-size:16px;text-decoration:none}'
+    + '#cloudGateLogin{background:#3498db;color:#fff}'
+    + '#cloudGateRetry{background:#2c3e50;color:#fff}';
+  document.head.appendChild(style);
+}
+
+function hideCloudGate() {
+  const overlay = document.getElementById('cloudGateOverlay');
+  if (overlay) overlay.classList.remove('open');
+  try { document.body.style.overflow = ''; } catch (e) {}
+}
+
+function showCloudGate(reason) {
+  if (!isCloudDataPage()) return;
+  ensureCloudGateStyles();
+  let overlay = document.getElementById('cloudGateOverlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'cloudGateOverlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.innerHTML = ''
+      + '<div id="cloudGatePanel">'
+      + '<h2 id="cloudGateTitle"></h2>'
+      + '<p id="cloudGateText"></p>'
+      + '<div id="cloudGateActions">'
+      + '<a id="cloudGateLogin" href="index.html">Zur Anmeldung</a>'
+      + '<button type="button" id="cloudGateRetry">Erneut versuchen</button>'
+      + '</div></div>';
+    document.body.appendChild(overlay);
+    const retryBtn = document.getElementById('cloudGateRetry');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', function () {
+        location.reload();
+      });
+    }
+  }
+  const kind = reason === 'network' || reason === 'server' ? reason : 'auth';
+  const titleEl = document.getElementById('cloudGateTitle');
+  const textEl = document.getElementById('cloudGateText');
+  const loginEl = document.getElementById('cloudGateLogin');
+  const retryEl = document.getElementById('cloudGateRetry');
+  if (kind === 'auth') {
+    if (titleEl) titleEl.textContent = 'Bitte melde dich erneut an.';
+    if (textEl) textEl.textContent = 'Die Cloud-Anmeldung fehlt oder ist abgelaufen. Schichten und Trinkgelder werden erst nach der Anmeldung geladen. Bitte melde dich erneut an, sonst können neue Einträge verloren gehen.';
+    if (loginEl) loginEl.style.display = '';
+    if (retryEl) retryEl.style.display = 'none';
+  } else if (kind === 'network') {
+    if (titleEl) titleEl.textContent = 'Keine Verbindung zum Server';
+    if (textEl) textEl.textContent = 'Keine Verbindung zum Server, bitte später erneut versuchen. Die Schichtliste wird nicht als leer angezeigt, damit vorhandene Daten nicht wie gelöscht wirken.';
+    if (loginEl) loginEl.style.display = 'none';
+    if (retryEl) retryEl.style.display = '';
+  } else {
+    if (titleEl) titleEl.textContent = 'Server gerade nicht erreichbar';
+    if (textEl) textEl.textContent = 'Der Server ist gerade nicht erreichbar. Bitte später erneut versuchen. Die Schichtliste wird nicht als leer angezeigt.';
+    if (loginEl) loginEl.style.display = 'none';
+    if (retryEl) retryEl.style.display = '';
+  }
+  overlay.classList.add('open');
+  try { document.body.style.overflow = 'hidden'; } catch (e) {}
+}
+
+async function requireCloudAccess() {
+  const access = await probeCloudAccess();
+  if (!access.ok) {
+    showCloudGate(access.reason);
+    const err = cloudError(access.message, access.reason);
+    throw err;
+  }
+  hideCloudGate();
+  return access.session;
 }
 
 async function signIn(email, password) {
@@ -202,16 +361,22 @@ async function restRequest(method, pathWithQuery, accessToken, bodyObj, extraHea
     });
   }
 
-  const res = await fetch(`${SUPABASE_URL}${pathWithQuery}`, {
-    method,
-    headers,
-    body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined
-  });
+  let res;
+  try {
+    res = await fetch(`${SUPABASE_URL}${pathWithQuery}`, {
+      method,
+      headers,
+      body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined
+    });
+  } catch (e) {
+    throw cloudError(cloudFailureMessage('network'), 'network');
+  }
 
   if (!res.ok) {
     const data = await res.json().catch(() => null);
     const msg = data && (data.message || data.error || data.hint) ? (data.message || data.error || data.hint) : `HTTP ${res.status}`;
-    throw new Error(msg);
+    const reason = res.status === 401 ? 'auth' : (res.status >= 500 ? 'server' : 'server');
+    throw cloudError(msg, reason, res.status);
   }
 
   if (method === 'GET' || String(pathWithQuery || '').indexOf('/rpc/') !== -1) {
@@ -288,7 +453,12 @@ function toWorkEntryRow(storeId, entry, deleted) {
 }
 
 async function fetchWorkEntries(storeId, workDate, range) {
-  const session = await getSession();
+  let session = null;
+  try {
+    session = await getSession();
+  } catch (e) {
+    return { ok: false, reason: classifyCloudFailure(e), entries: [], error: e };
+  }
   if (!session) return { ok: false, reason: 'auth', entries: [] };
   const sid = encodeURIComponent(String(storeId || getStoreId() || 'koeln').toLowerCase());
   let path = `/rest/v1/work_entries?store_id=eq.${sid}&deleted_at=is.null&select=payload&order=updated_at.asc`;
@@ -303,29 +473,33 @@ async function fetchWorkEntries(storeId, workDate, range) {
   }
   const entries = [];
   let offset = 0;
-  while (true) {
-    const rows = await restRequest(
-      'GET',
-      `${path}&limit=${WORK_ENTRY_PAGE}&offset=${offset}`,
-      session.access_token
-    );
-    const page = Array.isArray(rows) ? rows : [];
-    if (page.length === 0) break;
-    const firstId = page[0] && page[0].payload && page[0].payload.timestamp;
-    if (offset > 0 && firstId && entries.some(function (entry) { return entry.timestamp === firstId; })) break;
-    page.forEach(function (row) {
-      if (row && row.payload && typeof row.payload === 'object') entries.push(row.payload);
-    });
-    if (page.length < WORK_ENTRY_PAGE) break;
-    offset += WORK_ENTRY_PAGE;
-    if (offset > 50000) break;
+  try {
+    while (true) {
+      const rows = await restRequest(
+        'GET',
+        `${path}&limit=${WORK_ENTRY_PAGE}&offset=${offset}`,
+        session.access_token
+      );
+      const page = Array.isArray(rows) ? rows : [];
+      if (page.length === 0) break;
+      const firstId = page[0] && page[0].payload && page[0].payload.timestamp;
+      if (offset > 0 && firstId && entries.some(function (entry) { return entry.timestamp === firstId; })) break;
+      page.forEach(function (row) {
+        if (row && row.payload && typeof row.payload === 'object') entries.push(row.payload);
+      });
+      if (page.length < WORK_ENTRY_PAGE) break;
+      offset += WORK_ENTRY_PAGE;
+      if (offset > 50000) break;
+    }
+    return { ok: true, entries: entries };
+  } catch (e) {
+    return { ok: false, reason: classifyCloudFailure(e), entries: [], error: e };
   }
-  return { ok: true, entries: entries };
 }
 
 async function upsertWorkEntry(storeId, entry) {
   const session = await getSession();
-  if (!session) throw new Error('Nicht angemeldet.');
+  if (!session) throw cloudError(cloudFailureMessage('auth'), 'auth');
   const row = toWorkEntryRow(storeId, entry, false);
   await restRequest(
     'POST',
@@ -339,7 +513,7 @@ async function upsertWorkEntry(storeId, entry) {
 
 async function upsertWorkEntries(storeId, entries) {
   const session = await getSession();
-  if (!session) throw new Error('Nicht angemeldet.');
+  if (!session) throw cloudError(cloudFailureMessage('auth'), 'auth');
   const rows = [];
   (Array.isArray(entries) ? entries : []).forEach(function (entry) {
     try { rows.push(toWorkEntryRow(storeId, entry, false)); } catch (e) {}
@@ -359,7 +533,7 @@ async function upsertWorkEntries(storeId, entries) {
 
 async function deleteWorkEntry(storeId, entryId) {
   const session = await getSession();
-  if (!session) throw new Error('Nicht angemeldet.');
+  if (!session) throw cloudError(cloudFailureMessage('auth'), 'auth');
   const sid = encodeURIComponent(String(storeId || getStoreId() || 'koeln').toLowerCase());
   const eid = encodeURIComponent(String(entryId || ''));
   await restRequest(
@@ -1330,6 +1504,12 @@ window.cloud = {
   signIn,
   signOut,
   getSession,
+  probeCloudAccess,
+  requireCloudAccess,
+  showCloudGate,
+  hideCloudGate,
+  classifyCloudFailure,
+  cloudFailureMessage,
   getSessionUserEmail,
   getAllowedStoreIds,
   uploadStore,
@@ -1362,29 +1542,33 @@ window.cloud = {
 document.addEventListener('DOMContentLoaded', async () => {
   bindPasswordChangeUI();
   const onHub = /hub\.html$/i.test(location.pathname) || document.getElementById('hubTitle');
-  if (onHub) {
-    try {
-      const session = await getSession();
-      if (!session) {
-        location.replace('index.html');
+  const onTrinkgeld = /trinkgeld\.html$/i.test(location.pathname);
+  if (onHub || onTrinkgeld) {
+    const access = await probeCloudAccess();
+    if (!access.ok) {
+      showCloudGate(access.reason);
+      if (onHub) return;
+    } else if (onHub) {
+      try {
+        const allowed = await getAllowedStoreIds();
+        if (!allowed.includes(getStoreId())) {
+          location.replace('index.html');
+          return;
+        }
+        const switchLink = document.getElementById('switchStoreLink');
+        if (switchLink && allowed.length > 1) {
+          switchLink.style.display = '';
+        }
+      } catch (e) {
+        showCloudGate(classifyCloudFailure(e));
         return;
       }
-      const allowed = await getAllowedStoreIds();
-      if (!allowed.includes(getStoreId())) {
-        location.replace('index.html');
-        return;
-      }
-      const switchLink = document.getElementById('switchStoreLink');
-      if (switchLink && allowed.length > 1) {
-        switchLink.style.display = '';
-      }
-    } catch (e) {
-      location.replace('index.html');
+    }
+    if (!access.ok && onTrinkgeld) {
       return;
     }
   }
   const hasCloudUI = !!document.getElementById('cloudStatus');
-  const onTrinkgeld = /trinkgeld\.html$/i.test(location.pathname);
   if (!hasCloudUI && !onTrinkgeld) return;
 
   if (hasCloudUI) {
@@ -1392,9 +1576,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     await refreshCloudUI();
   }
 
+  let gated = false;
   try {
     const session = await getSession();
-    if (!session) return;
+    if (!session) {
+      if (onTrinkgeld || onHub) {
+        gated = true;
+        showCloudGate('auth');
+      }
+      return;
+    }
     const showStatus = hasCloudUI && isCloudAdmin(session);
     if (showStatus) setCloudOk('Lade Standort…');
     const current = await autoLoadCurrentStore();
@@ -1404,14 +1595,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         : `Keine Cloud-Daten für ${STORE_LABELS[current.storeId] || current.storeId}.`);
     }
   } catch (e) {
+    const reason = classifyCloudFailure(e);
+    if (onTrinkgeld || onHub) {
+      gated = true;
+      showCloudGate(reason);
+    }
     if (hasCloudUI) {
       setCloudErr(e && e.message ? e.message : 'Automatisches Laden fehlgeschlagen.');
     }
   } finally {
-    if (onTrinkgeld && typeof window.reloadTrinkgeldStoreState === 'function') {
+    if (!gated && onTrinkgeld && typeof window.reloadTrinkgeldStoreState === 'function') {
       try { window.reloadTrinkgeldStoreState(); } catch (err) {}
     }
-    if (onTrinkgeld && typeof window.flushTrinkgeldTipCloudSync === 'function') {
+    if (!gated && onTrinkgeld && typeof window.flushTrinkgeldTipCloudSync === 'function') {
       try { window.flushTrinkgeldTipCloudSync(); } catch (err) {}
     }
   }
