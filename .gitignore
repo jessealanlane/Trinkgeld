@@ -2,3 +2,9 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 *.log
+dev/tests/node_modules/
+dev/tests/fixture/
+dev/tests/output/
+app_state_sanitized.json
+work_entries_sanitized.json
+fixture.zip

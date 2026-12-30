@@ -2904,6 +2904,37 @@
             return getDepartmentHourlyRateForDate('spueler', dateString, isWeekend);
         }
 
+        // Date-based kitchen pooling: a procedure period can put Küche into the
+        // Service/Barista remainder pool without changing undated department settings.
+        function getKitchenPeriodSettings(dateString) {
+            const period = getProcedurePeriodForDate(dateString);
+            if (!period || !period.departmentSettings) return null;
+            return period.departmentSettings.kitchen || null;
+        }
+
+        function isKitchenPooledForDate(dateString) {
+            const settings = getKitchenPeriodSettings(dateString);
+            if (!settings) return false;
+            if (settings.distributionType === 'equal-share' || settings.distributionType === 'linked-group') {
+                return true;
+            }
+            return Array.isArray(settings.poolWith) && settings.poolWith.length > 0 && settings.percentage === undefined;
+        }
+
+        function getKitchenPoolDepartmentIds(dateString) {
+            const settings = getKitchenPeriodSettings(dateString) || {};
+            const poolWith = Array.isArray(settings.poolWith) && settings.poolWith.length > 0
+                ? settings.poolWith
+                : ['kitchen', 'service', 'barista'];
+            return Array.from(new Set(poolWith));
+        }
+
+        function kitchenPeriodHasCalculationRule(dateString) {
+            if (isKitchenPooledForDate(dateString)) return true;
+            const kitchenPercentage = getKitchenPercentageForDate(dateString);
+            return kitchenPercentage !== null && kitchenPercentage !== undefined;
+        }
+
         // ========================================
         // PÜNKTLICHKEIT (PUNCTUALITY) FEATURE SETTINGS
         // ========================================
@@ -7209,6 +7240,67 @@
             queueAppStateCloudSync();
         }
         
+        function kitchenPeriodSettingsArePooled(deptSettings) {
+            if (!deptSettings) return false;
+            if (deptSettings.distributionType === 'equal-share' || deptSettings.distributionType === 'linked-group') return true;
+            return Array.isArray(deptSettings.poolWith) && deptSettings.poolWith.length > 0 && deptSettings.percentage === undefined;
+        }
+
+        function buildKitchenPeriodDistributionFields(prefix, deptSettings) {
+            const kitchenLabel = getKitchenDepartmentLabel();
+            const pooled = kitchenPeriodSettingsArePooled(deptSettings);
+            const currentValue = deptSettings?.percentage !== undefined ? (deptSettings.percentage * 100).toFixed(1) : '20';
+            return `
+                <div class="form-group">
+                    <label for="${prefix}_kitchen_mode">${kitchenLabel} Verteilung:</label>
+                    <select id="${prefix}_kitchen_mode" onchange="toggleKitchenPeriodPercentageField('${prefix}')"
+                            style="width: 100%; padding: 10px; border: 2px solid #dee2e6; border-radius: 5px;">
+                        <option value="percentage" ${pooled ? '' : 'selected'}>Prozentual</option>
+                        <option value="pool" ${pooled ? 'selected' : ''}>Gemeinsamer Pool mit Service &amp; Barista (nach Stunden)</option>
+                    </select>
+                    <small style="color: #666;">Beim gemeinsamen Pool teilen Küche, Service und Barista den Restbetrag nach Stunden, nachdem die Spüler bezahlt sind.</small>
+                </div>
+                <div class="form-group" id="${prefix}_kitchen_percentage_group" style="display: ${pooled ? 'none' : 'block'};">
+                    <label for="${prefix}_kitchen_percentage">${kitchenLabel} Anteil (%):</label>
+                    <input type="number" id="${prefix}_kitchen_percentage" min="0" max="100" step="0.1" value="${currentValue}"
+                           style="width: 100%; padding: 10px; border: 2px solid #dee2e6; border-radius: 5px;">
+                    <small style="color: #666;">Geben Sie den Prozentsatz der Gesamtsumme ein, der an ${kitchenLabel} geht (z.B. 20 für 20%).</small>
+                </div>
+            `;
+        }
+
+        function toggleKitchenPeriodPercentageField(prefix) {
+            const mode = document.getElementById(`${prefix}_kitchen_mode`)?.value;
+            const group = document.getElementById(`${prefix}_kitchen_percentage_group`);
+            if (group) {
+                group.style.display = mode === 'pool' ? 'none' : 'block';
+            }
+        }
+
+        function readKitchenPeriodDistributionFromForm(prefix, displayName, errorDiv) {
+            const mode = document.getElementById(`${prefix}_kitchen_mode`)?.value || 'percentage';
+            if (mode === 'pool') {
+                return {
+                    distributionType: 'equal-share',
+                    poolWith: ['kitchen', 'service', 'barista']
+                };
+            }
+
+            const percentageInput = document.getElementById(`${prefix}_kitchen_percentage`)?.value;
+            if (percentageInput && !isNaN(parseFloat(percentageInput))) {
+                const percentage = parseFloat(percentageInput);
+                if (percentage >= 0 && percentage <= 100) {
+                    return { percentage: percentage / 100 };
+                }
+            }
+
+            if (errorDiv) {
+                errorDiv.textContent = `${displayName}: Bitte geben Sie einen gültigen Prozentsatz zwischen 0 und 100 ein.`;
+                errorDiv.style.display = 'block';
+            }
+            return null;
+        }
+
         function displayProcedureSettingsTable() {
             const container = document.getElementById('procedureSettingsTableContainer');
             if (!container) return;
@@ -7255,7 +7347,9 @@
                     deptsNeedingSettings.forEach(dept => {
                         const deptSettings = period.departmentSettings[dept.id];
                         if (dept.tipDistributionType === 'percentage') {
-                            if (deptSettings && deptSettings.percentage !== undefined) {
+                            if (dept.id === 'kitchen' && deptSettings && (deptSettings.distributionType === 'equal-share' || deptSettings.distributionType === 'linked-group' || (Array.isArray(deptSettings.poolWith) && deptSettings.percentage === undefined))) {
+                                html += `<td style="padding: 10px; border-right: 1px solid #dee2e6; text-align: center; font-weight: 600;">Pool</td>`;
+                            } else if (deptSettings && deptSettings.percentage !== undefined) {
                                 html += `<td style="padding: 10px; border-right: 1px solid #dee2e6; text-align: center; font-weight: 600;">${(deptSettings.percentage * 100).toFixed(1)}%</td>`;
                             } else {
                                 html += `<td style="padding: 10px; border-right: 1px solid #dee2e6; text-align: center; color: #999;">-</td>`;
@@ -7315,7 +7409,10 @@
                 let deptFieldsHtml = '';
                 deptsNeedingSettings.forEach(dept => {
                     if (dept.tipDistributionType === 'percentage') {
-                        deptFieldsHtml += `
+                        if (dept.id === 'kitchen') {
+                            deptFieldsHtml += buildKitchenPeriodDistributionFields('newPeriod', null);
+                        } else {
+                            deptFieldsHtml += `
                             <div class="form-group">
                                 <label for="newPeriod_${dept.id}_percentage">${dept.displayName} Anteil (%):</label>
                                 <input type="number" id="newPeriod_${dept.id}_percentage" min="0" max="100" step="0.1" value="15" 
@@ -7323,6 +7420,7 @@
                                 <small style="color: #666;">Geben Sie den Prozentsatz der Gesamtsumme ein, der an ${dept.displayName} geht (z.B. 15 für 15%).</small>
                             </div>
                         `;
+                        }
                     } else if (dept.tipDistributionType === 'hourly-rate') {
                         deptFieldsHtml += `
                             <div class="form-group">
@@ -7403,6 +7501,12 @@
             // Collect settings for each department
             deptsNeedingSettings.forEach(dept => {
                 if (dept.tipDistributionType === 'percentage') {
+                    if (dept.id === 'kitchen') {
+                        const kitchenSettings = readKitchenPeriodDistributionFromForm('newPeriod', dept.displayName, errorDiv);
+                        if (!kitchenSettings) return;
+                        departmentSettings.kitchen = kitchenSettings;
+                        return;
+                    }
                     const percentageInput = document.getElementById(`newPeriod_${dept.id}_percentage`)?.value;
                     if (percentageInput && !isNaN(parseFloat(percentageInput))) {
                         const percentage = parseFloat(percentageInput);
@@ -7435,6 +7539,10 @@
                     };
                 }
             });
+
+            if (deptsNeedingSettings.some(dept => dept.id === 'kitchen') && !departmentSettings.kitchen) {
+                return;
+            }
             
             const nextId = tipProcedurePeriods.length > 0 ? 
                 Math.max(...tipProcedurePeriods.map(p => p.id)) + 1 : 1;
@@ -7495,8 +7603,11 @@
             deptsNeedingSettings.forEach(dept => {
                 const deptSettings = period.departmentSettings[dept.id];
                 if (dept.tipDistributionType === 'percentage') {
-                    const currentValue = deptSettings?.percentage ? (deptSettings.percentage * 100).toFixed(1) : '15';
-                    deptFieldsHtml += `
+                    if (dept.id === 'kitchen') {
+                        deptFieldsHtml += buildKitchenPeriodDistributionFields('editPeriod', deptSettings);
+                    } else {
+                        const currentValue = deptSettings?.percentage ? (deptSettings.percentage * 100).toFixed(1) : '15';
+                        deptFieldsHtml += `
                         <div class="form-group">
                             <label for="editPeriod_${dept.id}_percentage">${dept.displayName} Anteil (%):</label>
                             <input type="number" id="editPeriod_${dept.id}_percentage" min="0" max="100" step="0.1" value="${currentValue}" 
@@ -7504,6 +7615,7 @@
                             <small style="color: #666;">Geben Sie den Prozentsatz der Gesamtsumme ein, der an ${dept.displayName} geht (z.B. 15 für 15%).</small>
                         </div>
                     `;
+                    }
                 } else if (dept.tipDistributionType === 'hourly-rate') {
                     const weekdayRate = deptSettings?.weekdayRate ? deptSettings.weekdayRate.toFixed(2) : '2.00';
                     const weekendRate = deptSettings?.weekendRate ? deptSettings.weekendRate.toFixed(2) : '3.00';
@@ -7588,6 +7700,12 @@
             // Collect settings for each department
             deptsNeedingSettings.forEach(dept => {
                 if (dept.tipDistributionType === 'percentage') {
+                    if (dept.id === 'kitchen') {
+                        const kitchenSettings = readKitchenPeriodDistributionFromForm('editPeriod', dept.displayName, errorDiv);
+                        if (!kitchenSettings) return;
+                        departmentSettings.kitchen = kitchenSettings;
+                        return;
+                    }
                     const percentageInput = document.getElementById(`editPeriod_${dept.id}_percentage`)?.value;
                     if (percentageInput && !isNaN(parseFloat(percentageInput))) {
                         const percentage = parseFloat(percentageInput);
@@ -7620,6 +7738,10 @@
                     };
                 }
             });
+
+            if (deptsNeedingSettings.some(dept => dept.id === 'kitchen') && !departmentSettings.kitchen) {
+                return;
+            }
             
             // Update period
             period.startDate = startDate;
@@ -8822,8 +8944,84 @@
             };
         }
         
+        function recalculatePooledKitchenCalculation(calc) {
+            if (!calc || !calc.date) return calc;
+
+            const isWeekend = calc.isWeekend === true || calc.isWeekend === 'weekend';
+            const oldSpuelerTotalTips = (calc.spueler || []).reduce((total, emp) => total + (emp.tips || 0), 0);
+            const spuelerTotalHours = (calc.spueler || []).reduce((total, emp) => total + (emp.hours || 0), 0);
+            const fallbackSpuelerRate = spuelerTotalHours > 0 ? oldSpuelerTotalTips / spuelerTotalHours : getDefaultSpuelerHourlyRate(calc.date, isWeekend);
+            const manualSpuelerConfig = getManualSpuelerConfigFromSource(tipData[calc.date], fallbackSpuelerRate)
+                || getManualSpuelerConfigFromSource(calc, fallbackSpuelerRate);
+            const spuelerDistribution = calculateSpuelerDistribution(calc.date, calc.spueler || [], isWeekend, manualSpuelerConfig);
+            const newSpuelerRate = spuelerDistribution.uniformRate ?? spuelerDistribution.defaultRate;
+            const oldSpuelerRate = spuelerTotalHours > 0 ? oldSpuelerTotalTips / spuelerTotalHours : newSpuelerRate;
+            const oldSpuelerSignature = getSpuelerRateSignature(calc.spueler);
+            const newSpuelerSignature = spuelerDistribution.allocations
+                .map((entry, index) => `${getSpuelerEmployeeKey((calc.spueler || [])[index])}:${entry.hourlyRate.toFixed(2)}`)
+                .sort()
+                .join('|');
+
+            const poolDeptIds = getKitchenPoolDepartmentIds(calc.date);
+            const poolHours = poolDeptIds.reduce((sum, deptId) => {
+                return sum + (calc[deptId] || []).reduce((deptTotal, emp) => deptTotal + (emp.hours || 0), 0);
+            }, 0);
+            const remainingTips = calc.totalTips - spuelerDistribution.totalTips;
+            const poolHourlyRate = poolHours > 0 ? remainingTips / poolHours : 0;
+
+            const oldPoolSignature = poolDeptIds
+                .map(deptId => `${deptId}:${getEmployeeCalculationSignature(calc[deptId] || [])}`)
+                .join('|');
+            const newPoolSignature = poolDeptIds
+                .map(deptId => {
+                    const signature = (calc[deptId] || [])
+                        .map(emp => `${getSpuelerEmployeeKey(emp)}:${(Number(emp.hours) || 0).toFixed(2)}:${poolHourlyRate.toFixed(2)}:${(((Number(emp.hours) || 0) * poolHourlyRate)).toFixed(2)}`)
+                        .sort()
+                        .join('|');
+                    return `${deptId}:${signature}`;
+                })
+                .join('|');
+
+            const kitchenNeedsUpdate = calc.kitchenPercentage !== null && calc.kitchenPercentage !== undefined;
+            const spuelerNeedsUpdate = Math.abs(oldSpuelerRate - newSpuelerRate) >= 0.01 || oldSpuelerSignature !== newSpuelerSignature;
+            const poolNeedsUpdate = oldPoolSignature !== newPoolSignature;
+
+            if (!kitchenNeedsUpdate && !spuelerNeedsUpdate && !poolNeedsUpdate) {
+                return calc;
+            }
+
+            (calc.spueler || []).forEach((emp, index) => {
+                const allocation = spuelerDistribution.allocations[index];
+                emp.tips = allocation.tips;
+                emp.hourlyRate = allocation.hourlyRate;
+                emp.baseRate = allocation.hourlyRate;
+            });
+
+            poolDeptIds.forEach(deptId => {
+                (calc[deptId] || []).forEach(emp => {
+                    emp.tips = (emp.hours || 0) * poolHourlyRate;
+                    emp.hourlyRate = poolHourlyRate;
+                });
+            });
+
+            calc.rates = calc.rates || {};
+            calc.rates.spueler = newSpuelerRate;
+            poolDeptIds.forEach(deptId => {
+                calc.rates[deptId] = poolHourlyRate;
+            });
+            calc.kitchenPercentage = null;
+            calc.manualSpuelerMode = manualSpuelerConfig ? manualSpuelerConfig.mode : null;
+            calc.manualSpuelerTargets = manualSpuelerConfig ? [...manualSpuelerConfig.targetKeys] : [];
+            console.log(`🔄 Recalculated pooled kitchen calculation for ${calc.date}`);
+            return calc;
+        }
+
         // Recalculate an old calculation using current tip procedure settings
         function recalculateOldCalculation(calc) {
+            if (calc && isKitchenPooledForDate(calc.date)) {
+                return recalculatePooledKitchenCalculation(calc);
+            }
+
             // Get kitchen percentage for this calculation's date
             const kitchenPercentage = getKitchenPercentageForDate(calc.date);
             if (kitchenPercentage === null || kitchenPercentage === undefined) {
@@ -8983,11 +9181,15 @@
                     }
                     const oldPercentage = calc.kitchenPercentage !== undefined ? calc.kitchenPercentage : null;
                     const oldSpuelerSignature = getEmployeeCalculationSignature(calc.spueler || []);
+                    const oldKitchenSignature = getEmployeeCalculationSignature(calc.kitchen || []);
                     const oldServiceSignature = getEmployeeCalculationSignature(calc.service || []);
                     const oldBaristaSignature = getEmployeeCalculationSignature(calc.barista || []);
                     
                     const updated = recalculateOldCalculation(calc);
-                    const kitchenChanged = oldPercentage === null || Math.abs(oldPercentage - updated.kitchenPercentage) >= 0.0001;
+                    const kitchenChanged = oldKitchenSignature !== getEmployeeCalculationSignature(updated.kitchen || [])
+                        || (isKitchenPooledForDate(date)
+                            ? (oldPercentage !== null && oldPercentage !== undefined)
+                            : (oldPercentage === null || Math.abs(oldPercentage - updated.kitchenPercentage) >= 0.0001));
                     const spuelerChanged = oldSpuelerSignature !== getEmployeeCalculationSignature(updated.spueler || []);
                     const serviceChanged = oldServiceSignature !== getEmployeeCalculationSignature(updated.service || []);
                     const baristaChanged = oldBaristaSignature !== getEmployeeCalculationSignature(updated.barista || []);
@@ -9863,6 +10065,24 @@
                 showMessage('Keine Arbeitseinträge für dieses Datum gefunden!', 'warning');
                 return;
             }
+
+            if (isKitchenPooledForDate(date)) {
+                const results = buildPooledKitchenCalculation({
+                    date,
+                    totalTips,
+                    dayType,
+                    isWeekend,
+                    spuelerAdjustment,
+                    manualSpuelerConfig,
+                    dayEntries,
+                    cardTips: parseFloat(document.getElementById('cardTips')?.value) || 0,
+                    cashTips: parseFloat(document.getElementById('cashTips')?.value) || 0,
+                    includeDisplayFields: true
+                });
+                displayCalculationResults(results);
+                window.currentCalculation = results;
+                return;
+            }
             
             // Get all active departments and group by distribution type
             const activeDepts = getAllActiveDepartments();
@@ -10104,23 +10324,27 @@
             const showPunctuality = hasPunctualityPeriodForDate(results.date);
             
             // ALWAYS check if calculation matches current settings and update if needed
-            // recalculateOldCalculation handles all checks (kitchen percentage and spüler rates)
+            // recalculateOldCalculation handles all checks (kitchen percentage, pooling and spüler rates)
             const kitchenPercentage = getKitchenPercentageForDate(results.date);
-            if (kitchenPercentage !== null && kitchenPercentage !== undefined) {
+            const kitchenPooled = isKitchenPooledForDate(results.date);
+            if (kitchenPooled || (kitchenPercentage !== null && kitchenPercentage !== undefined)) {
                 const originalPercentage = results.kitchenPercentage;
                 const originalSpuelerRate = results.spueler.length > 0 && results.spueler[0].hourlyRate !== undefined ? results.spueler[0].hourlyRate : null;
                 const originalSpuelerSignature = getSpuelerRateSignature(results.spueler);
+                const originalKitchenSignature = getEmployeeCalculationSignature(results.kitchen || []);
                 const originalServiceSignature = getEmployeeCalculationSignature(results.service || []);
                 const originalBaristaSignature = getEmployeeCalculationSignature(results.barista || []);
                 
                 results = recalculateOldCalculation(results);
                 
-                if (results.kitchenPercentage !== undefined && results.kitchenPercentage !== null) {
+                if (kitchenPooled || (results.kitchenPercentage !== undefined && results.kitchenPercentage !== null)) {
                     const newSpuelerRate = results.spueler.length > 0 && results.spueler[0].hourlyRate !== undefined ? results.spueler[0].hourlyRate : null;
                     const newSpuelerSignature = getSpuelerRateSignature(results.spueler);
+                    const newKitchenSignature = getEmployeeCalculationSignature(results.kitchen || []);
                     const newServiceSignature = getEmployeeCalculationSignature(results.service || []);
                     const newBaristaSignature = getEmployeeCalculationSignature(results.barista || []);
-                    const wasUpdated = originalPercentage !== results.kitchenPercentage || 
+                    const wasUpdated = originalPercentage !== results.kitchenPercentage ||
+                                     originalKitchenSignature !== newKitchenSignature ||
                                      (originalSpuelerRate !== null && newSpuelerRate !== null && Math.abs(originalSpuelerRate - newSpuelerRate) >= 0.01) ||
                                      originalSpuelerSignature !== newSpuelerSignature ||
                                      originalServiceSignature !== newServiceSignature ||
@@ -10246,11 +10470,13 @@
             if (deptResults.length > 0) {
                 // Get department percentage if applicable
                 let percentageText = '';
-                if (distributionType === 'percentage') {
+                if (distributionType === 'percentage' && !(dept.id === 'kitchen' && isKitchenPooledForDate(results.date))) {
                     const percentage = getDepartmentPercentageForDate(dept.id, results.date);
                     if (percentage !== null && percentage !== undefined) {
                         percentageText = `${(percentage * 100).toFixed(1)}% der Gesamtsumme | `;
                     }
+                } else if (dept.id === 'kitchen' && isKitchenPooledForDate(results.date)) {
+                    percentageText = 'Gemeinsamer Pool mit Service &amp; Barista | ';
                 }
                 
                 const isServiceBaristaCombined = (
@@ -13735,6 +13961,110 @@
             }
         }
         
+        function buildPooledKitchenCalculation(options) {
+            const date = options.date;
+            const totalTips = options.totalTips;
+            const dayType = options.dayType;
+            const isWeekend = options.isWeekend;
+            const spuelerAdjustment = options.spuelerAdjustment;
+            const manualSpuelerConfig = options.manualSpuelerConfig;
+            const dayEntries = options.dayEntries;
+            const poolDeptIds = getKitchenPoolDepartmentIds(date);
+
+            const kitchenEntries = dayEntries.filter(entry => entry.department === 'kitchen');
+            const spuelerEntries = dayEntries.filter(entry => entry.department === 'spueler');
+            const serviceEntries = dayEntries.filter(entry => entry.department === 'service');
+            const baristaEntries = dayEntries.filter(entry => entry.department === 'barista');
+            const spuelerDistribution = calculateSpuelerDistribution(date, spuelerEntries, isWeekend, manualSpuelerConfig);
+            const spuelerHourlyRate = spuelerDistribution.uniformRate ?? spuelerDistribution.defaultRate;
+            const spuelerTotalTips = spuelerDistribution.totalTips;
+
+            const poolEntries = dayEntries.filter(entry => poolDeptIds.includes(entry.department));
+            const poolTotalHours = poolEntries.reduce((total, entry) => {
+                return total + calculateWorkHoursFromStatus(entry.startTime, entry.endTime, entry.lateStatus, entry.breakDuration || 0, date);
+            }, 0);
+            const poolTotalTips = totalTips - spuelerTotalTips;
+            const poolHourlyRate = poolTotalHours > 0 ? poolTotalTips / poolTotalHours : 0;
+
+            const results = {
+                date: date,
+                totalTips: totalTips,
+                cardTips: options.cardTips || 0,
+                cashTips: options.cashTips || 0,
+                isWeekend: dayType,
+                spuelerAdjustment: spuelerAdjustment,
+                manualSpuelerMode: options.includeDisplayFields
+                    ? (dayType === 'manual' ? (manualSpuelerConfig?.mode || 'all') : null)
+                    : (manualSpuelerConfig?.mode || null),
+                manualSpuelerTargets: options.includeDisplayFields
+                    ? (dayType === 'manual' ? (manualSpuelerConfig?.targetKeys || []) : [])
+                    : (manualSpuelerConfig?.targetKeys || []),
+                kitchenPercentage: null,
+                rates: {
+                    kitchen: poolHourlyRate,
+                    spueler: spuelerHourlyRate,
+                    service: poolHourlyRate,
+                    barista: poolHourlyRate
+                },
+                kitchen: [],
+                spueler: [],
+                service: [],
+                barista: []
+            };
+
+            const pushPoolEmployee = (entry, deptId) => {
+                const workHours = calculateWorkHoursFromStatus(entry.startTime, entry.endTime, entry.lateStatus, entry.breakDuration || 0, date);
+                const employeeData = {
+                    name: entry.name,
+                    email: entry.email,
+                    hours: workHours,
+                    hourlyRate: poolHourlyRate,
+                    tips: workHours * poolHourlyRate,
+                    status: entry.lateStatus
+                };
+                if (options.includeDisplayFields) {
+                    employeeData.employeeNumber = entry.employeeNumber;
+                    employeeData.lateStatus = entry.lateStatus;
+                    employeeData.startTime = entry.startTime;
+                    employeeData.endTime = entry.endTime;
+                    employeeData.breakDuration = entry.breakDuration || 0;
+                    employeeData.timestamp = entry.timestamp;
+                    employeeData.department = entry.department;
+                }
+                results[deptId].push(employeeData);
+            };
+
+            kitchenEntries.forEach(entry => pushPoolEmployee(entry, 'kitchen'));
+
+            spuelerEntries.forEach((entry, index) => {
+                const allocation = spuelerDistribution.allocations[index];
+                const employeeData = {
+                    name: entry.name,
+                    email: entry.email,
+                    employeeNumber: entry.employeeNumber,
+                    hours: allocation.hours,
+                    baseRate: allocation.hourlyRate,
+                    adjustment: 0,
+                    hourlyRate: allocation.hourlyRate,
+                    tips: allocation.tips,
+                    status: entry.lateStatus
+                };
+                if (options.includeDisplayFields) {
+                    employeeData.lateStatus = entry.lateStatus;
+                    employeeData.startTime = entry.startTime;
+                    employeeData.endTime = entry.endTime;
+                    employeeData.breakDuration = entry.breakDuration || 0;
+                    employeeData.timestamp = entry.timestamp;
+                    employeeData.department = entry.department;
+                }
+                results.spueler.push(employeeData);
+            });
+
+            serviceEntries.forEach(entry => pushPoolEmployee(entry, 'service'));
+            baristaEntries.forEach(entry => pushPoolEmployee(entry, 'barista'));
+            return results;
+        }
+
         function calculateAndSaveTips() {
             const date = document.getElementById('workDate').value;
             const totalTips = parseFloat(document.getElementById('totalTips').value) || 0;
@@ -13751,6 +14081,26 @@
             
             if (dayEntries.length === 0) {
                 return; // Don't calculate if no work entries for this date
+            }
+
+            if (isKitchenPooledForDate(date)) {
+                const results = buildPooledKitchenCalculation({
+                    date,
+                    totalTips,
+                    dayType,
+                    isWeekend,
+                    spuelerAdjustment,
+                    manualSpuelerConfig,
+                    dayEntries,
+                    cardTips: parseFloat(document.getElementById('cardTips')?.value) || 0,
+                    cashTips: parseFloat(document.getElementById('cashTips')?.value) || 0,
+                    includeDisplayFields: false
+                });
+                results.timestamp = new Date().toISOString();
+                dailyCalculations[results.date] = results;
+                persistDailyCalculationsLocal();
+                window.currentCalculation = results;
+                return results;
             }
             
             // Get kitchen percentage for this date
@@ -14591,8 +14941,9 @@
                 if (!calc || !calc.date) return;
                 
                 // Check if calculation needs updating
+                const kitchenPooled = isKitchenPooledForDate(calc.date);
                 const kitchenPercentage = getKitchenPercentageForDate(calc.date);
-                if (kitchenPercentage === null || kitchenPercentage === undefined) {
+                if (!kitchenPooled && (kitchenPercentage === null || kitchenPercentage === undefined)) {
                     // No kitchen settings for this date - skip
                     return;
                 }
@@ -14604,7 +14955,12 @@
                 
                 // Check kitchen percentage
                 const currentPercentage = calc.kitchenPercentage !== undefined ? calc.kitchenPercentage : null;
-                if (currentPercentage === null || Math.abs(currentPercentage - kitchenPercentage) >= 0.0001) {
+                if (kitchenPooled) {
+                    // Do not auto-convert stored percentage days; the owner recalculates those explicitly.
+                    if (currentPercentage !== null) {
+                        return;
+                    }
+                } else if (currentPercentage === null || Math.abs(currentPercentage - kitchenPercentage) >= 0.0001) {
                     needsUpdate = true;
                 }
                 
@@ -14806,7 +15162,7 @@
                 let updatedCount = 0;
                 Object.keys(dailyCalculations).forEach(date => {
                     const calc = dailyCalculations[date];
-                    if (calc && (calc.kitchenPercentage === undefined || calc.kitchenPercentage === null)) {
+                    if (calc && !isKitchenPooledForDate(date) && (calc.kitchenPercentage === undefined || calc.kitchenPercentage === null)) {
                         const updated = recalculateOldCalculation(calc);
                         if (updated && updated.kitchenPercentage !== undefined && updated.kitchenPercentage !== null) {
                             dailyCalculations[date] = updated;
