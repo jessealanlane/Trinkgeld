@@ -1,0 +1,11 @@
+{
+  "name": "trinkgeld-tip-harness",
+  "private": true,
+  "description": "Headless comparison harness for tip calculations. Not loaded by the live GitHub Pages site.",
+  "scripts": {
+    "compare": "node compare-tip-calculations.js"
+  },
+  "dependencies": {
+    "jsdom": "^26.1.0"
+  }
+}
